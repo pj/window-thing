@@ -220,45 +220,73 @@ struct MultiMonitorCommitTests {
 @Suite("OverlayViewModel.addMonitor")
 struct AddMonitorTests {
 
+    /// Monitors go into an ordinary set, never the fallback at index 0, and only
+    /// while they are attached — so these start from a layout that has somewhere
+    /// to put one, with the display plugged in.
+    private static func vmAddingInto(
+        _ set: ScreenConfig,
+        attaching name: String = "External"
+    ) -> (OverlayViewModel, MockLayoutManager, MockConfigManager) {
+        let layout = Layout(name: "Solo", screenSets: [Layout.defaultScreenSet, set])
+        let (vm, lm, cm) = makeVM(layouts: [layout])
+        vm.displays = [
+            Display(id: 1, name: "Built-in",
+                    frame: WindowFrame(x: 0, y: 0, width: 1920, height: 1080), isMain: true),
+            Display(id: 2, name: name,
+                    frame: WindowFrame(x: 1920, y: 0, width: 1920, height: 1080), isMain: false)
+        ]
+        vm.selectScreenSet(1)
+        return (vm, lm, cm)
+    }
+
     @Test("A new monitor starts empty when the layout already has a stack")
     func doesNotAddASecondStack() {
         // Regression: `addingDisplay` defaults to a full stack, so adding a
         // display used to leave the layout with two.
-        let layout = Layout(name: "Solo", screenSets: [
+        let (vm, _, _) = Self.vmAddingInto(
             ScreenConfig(layouts: [ScreenConfig.primaryKey: .stackAll()])
-        ])
-        let (vm, _, _) = makeVM(layouts: [layout])
+        )
 
         vm.addMonitorToScreenSet("External")
 
-        let screenSet = vm.editingLayout?.screenSets[0]
+        let screenSet = vm.editingLayout?.screenSets[1]
         #expect(screenSet?.stackKeys == [ScreenConfig.primaryKey])
         #expect(screenSet?.layouts["External"]?.type == .empty)
     }
 
     @Test("A new monitor takes the stack when nothing else holds it")
     func takesStackWhenLayoutHasNone() {
-        let layout = Layout(name: "Solo", screenSets: [
+        let (vm, _, _) = Self.vmAddingInto(
             ScreenConfig(layouts: [ScreenConfig.primaryKey: .pinned(app: "Mail")])
-        ])
-        let (vm, _, _) = makeVM(layouts: [layout])
+        )
 
         vm.addMonitorToScreenSet("External")
 
-        #expect(vm.editingLayout?.screenSets[0].stackKeys == ["External"])
+        #expect(vm.editingLayout?.screenSets[1].stackKeys == ["External"])
     }
 
     @Test("Adding a display is saved, not just held in memory")
     func addingADisplayPersists() {
-        let layout = Layout(name: "Solo", screenSets: [
+        let (vm, lm, cm) = Self.vmAddingInto(
             ScreenConfig(layouts: [ScreenConfig.primaryKey: .stackAll()])
-        ])
-        let (vm, lm, cm) = makeVM(layouts: [layout])
+        )
 
         vm.addMonitorToScreenSet("External")
 
         #expect(lm.updatedLayouts.count == 1)
-        #expect(cm.savedLayouts.first?.screenSets[0].layouts["External"] != nil)
+        #expect(cm.savedLayouts.first?.screenSets[1].layouts["External"] != nil)
+    }
+
+    @Test("The fallback set takes no monitors, however it is selected")
+    func fallbackRefusesMonitors() {
+        let (vm, _, _) = Self.vmAddingInto(
+            ScreenConfig(layouts: [ScreenConfig.primaryKey: .stackAll()])
+        )
+        vm.selectScreenSet(Layout.defaultScreenSetIndex)
+
+        vm.addMonitorToScreenSet("External")
+
+        #expect(vm.editingLayout?.screenSets[0].containsOnlyPrimary == true)
     }
 }
 

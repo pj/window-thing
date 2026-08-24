@@ -259,18 +259,33 @@ struct AddRemoveScreenSetTests {
         #expect(vm.editingLayout!.screenSets.count == 1)  // Still 1
     }
 
-    @Test("removeScreenSet at 0 when selected advances to next")
-    func removeFirstScreenSet() {
+    @Test("removeScreenSet refuses index 0 — that set is the fallback")
+    func removeFirstScreenSetIsRefused() {
+        // Index 0 is the set a layout falls back to when nothing else matches,
+        // so removing it would leave the layout undefined on unfamiliar screens.
         let layout = makeMultiScreenSetLayout()
         let (vm, _, _, _) = makeVM(layouts: [layout])
         vm.startEditing(layout)
         vm.selectScreenSet(0)
 
-        vm.removeScreenSet(at: 0)
+        vm.removeScreenSet(at: Layout.defaultScreenSetIndex)
 
-        #expect(vm.selectedScreenSetIndex == 0)  // Still 0 (now pointing to old index 1)
-        // The new index 0 should be the old dual-display config
-        #expect(vm.editingLayout!.screenSets[0].layouts["External Display"] != nil)
+        #expect(vm.editingLayout!.screenSets.count == layout.screenSets.count)
+        #expect(vm.selectedScreenSetIndex == 0)
+    }
+
+    @Test("removeScreenSet past the fallback pulls the selection back in range")
+    func removeLastScreenSetClampsSelection() {
+        let layout = makeMultiScreenSetLayout()
+        let (vm, _, _, _) = makeVM(layouts: [layout])
+        vm.startEditing(layout)
+        let last = vm.editingLayout!.screenSets.count - 1
+        vm.selectScreenSet(last)
+
+        vm.removeScreenSet(at: last)
+
+        #expect(vm.editingLayout!.screenSets.count == layout.screenSets.count - 1)
+        #expect(vm.selectedScreenSetIndex == vm.editingLayout!.screenSets.count - 1)
     }
 }
 

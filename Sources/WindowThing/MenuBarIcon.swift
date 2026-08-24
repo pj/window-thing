@@ -134,16 +134,36 @@ extension NSImage {
     /// Creates a menu item icon representing a layout structure
     /// The icon shows a simplified view of how windows are arranged
     static func layoutIcon(for layout: Layout, size: NSSize = NSSize(width: 16, height: 16)) -> NSImage {
+        LayoutIconCache.shared.image(for: layout, size: size) {
+            drawLayoutIcon(for: layout, size: size)
+        }
+    }
+
+    private static func drawLayoutIcon(for layout: Layout, size: NSSize) -> NSImage {
         let image = NSImage(size: size, flipped: false) { rect in
             NSColor.black.setStroke()
             NSColor.black.setFill()
 
-            let padding: CGFloat = 1.0
+            // Everything here was tuned for the 16pt menubar icon. The layout
+            // bar draws the same graphic six times that size, where a 1.5pt
+            // corner reads as a square and a hairline separator all but
+            // disappears. Strokes grow with the square root of the size — a
+            // proportional stroke at 96pt would be a fat black bar — while the
+            // corner grows linearly, since that is what keeps the silhouette
+            // looking like the same object. At 16pt both are identities, so the
+            // menubar is unchanged.
+            let strokeScale = max(1.0, (size.height / 16.0).squareRoot())
+            let padding: CGFloat = 1.0 * strokeScale
             let screenRect = rect.insetBy(dx: padding, dy: padding)
 
             // Draw the monitor outline
-            let bezelPath = NSBezierPath(roundedRect: screenRect, xRadius: 1.5, yRadius: 1.5)
-            bezelPath.lineWidth = 1.0
+            let cornerRadius = max(1.5, size.height * 0.075)
+            let bezelPath = NSBezierPath(
+                roundedRect: screenRect,
+                xRadius: cornerRadius,
+                yRadius: cornerRadius
+            )
+            bezelPath.lineWidth = 1.0 * strokeScale
             bezelPath.stroke()
 
             // Get the primary display's layout
@@ -160,7 +180,7 @@ extension NSImage {
                                                dy: bezelPath.lineWidth / 2)
 
             // Draw the layout structure
-            drawLayoutNode(primaryLayout, in: innerRect)
+            drawLayoutNode(primaryLayout, in: innerRect, strokeScale: strokeScale)
 
             return true
         }
@@ -170,15 +190,15 @@ extension NSImage {
     }
 
     /// Recursively draws a layout node structure
-    private static func drawLayoutNode(_ node: LayoutNode, in rect: NSRect) {
+    private static func drawLayoutNode(_ node: LayoutNode, in rect: NSRect, strokeScale: CGFloat = 1.0) {
         switch node.type {
         case .columns:
             if let children = node.columns {
-                drawColumns(children, in: rect)
+                drawColumns(children, in: rect, strokeScale: strokeScale)
             }
         case .rows:
             if let children = node.rows {
-                drawRows(children, in: rect)
+                drawRows(children, in: rect, strokeScale: strokeScale)
             }
         case .pinned, .empty, .stack, .floatZoomed:
             // Single cell or unsupported types, nothing to draw inside
@@ -186,7 +206,7 @@ extension NSImage {
         }
     }
 
-    private static func drawColumns(_ children: [LayoutNode], in rect: NSRect) {
+    private static func drawColumns(_ children: [LayoutNode], in rect: NSRect, strokeScale: CGFloat = 1.0) {
         guard children.count > 1, rect.width > 1, rect.height > 1 else { return }
 
         let defaultP = 100.0 / CGFloat(children.count)
@@ -202,7 +222,7 @@ extension NSImage {
                 let separatorPath = NSBezierPath()
                 separatorPath.move(to: NSPoint(x: x, y: rect.minY))
                 separatorPath.line(to: NSPoint(x: x, y: rect.maxY))
-                separatorPath.lineWidth = 0.8
+                separatorPath.lineWidth = 0.8 * strokeScale
                 separatorPath.stroke()
             }
 
@@ -210,14 +230,14 @@ extension NSImage {
                 // Not inset: a nested split has to reach this column's own edges
                 // for its dividers to meet the ones around it.
                 let columnRect = NSRect(x: x, y: rect.minY, width: width, height: rect.height)
-                drawLayoutNode(child, in: columnRect)
+                drawLayoutNode(child, in: columnRect, strokeScale: strokeScale)
             }
 
             x += width
         }
     }
 
-    private static func drawRows(_ children: [LayoutNode], in rect: NSRect) {
+    private static func drawRows(_ children: [LayoutNode], in rect: NSRect, strokeScale: CGFloat = 1.0) {
         guard children.count > 1, rect.width > 1, rect.height > 1 else { return }
 
         let defaultP = 100.0 / CGFloat(children.count)
@@ -233,17 +253,63 @@ extension NSImage {
                 let separatorPath = NSBezierPath()
                 separatorPath.move(to: NSPoint(x: rect.minX, y: y))
                 separatorPath.line(to: NSPoint(x: rect.maxX, y: y))
-                separatorPath.lineWidth = 0.8
+                separatorPath.lineWidth = 0.8 * strokeScale
                 separatorPath.stroke()
             }
 
             if height > 2 {
                 // Not inset, for the same reason as the columns above.
                 let rowRect = NSRect(x: rect.minX, y: y - height, width: rect.width, height: height)
-                drawLayoutNode(child, in: rowRect)
+                drawLayoutNode(child, in: rowRect, strokeScale: strokeScale)
             }
 
             y -= height
         }
+    }
+}
+
+/// Memoises the drawn icon per layout, per size.
+///
+/// The layout bar draws this at 154x96 for every layout at once, and SwiftUI
+/// re-evaluates those bodies on any change to the view model — including each
+/// keystroke while renaming. Redrawing six bitmaps of that size per keystroke
+/// was slow enough to drop characters: the interface tests caught it as a typed
+/// "Two Words" arriving as "Two Word". At the menubar's 16pt the redraw was
+/// cheap enough that this never mattered before.
+///
+/// Keyed on identity and size, and validated against the layout's whole value,
+/// so any change to a layout's shape or name misses and redraws. Bounded by the
+/// number of layouts times the two sizes actually asked for.
+private final class LayoutIconCache: @unchecked Sendable {
+    static let shared = LayoutIconCache()
+
+    private struct Key: Hashable {
+        let id: UUID
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    private var entries: [Key: (layout: Layout, image: NSImage)] = [:]
+    private let lock = NSLock()
+
+    func image(for layout: Layout, size: NSSize, draw: () -> NSImage) -> NSImage {
+        let key = Key(id: layout.id, width: size.width, height: size.height)
+
+        lock.lock()
+        if let hit = entries[key], hit.layout == layout {
+            lock.unlock()
+            return hit.image
+        }
+        lock.unlock()
+
+        // Drawn outside the lock: it is the expensive part, and holding a lock
+        // across it would serialise every card in the bar behind the first.
+        let image = draw()
+
+        lock.lock()
+        entries[key] = (layout, image)
+        lock.unlock()
+
+        return image
     }
 }

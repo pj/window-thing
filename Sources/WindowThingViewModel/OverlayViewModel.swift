@@ -735,9 +735,112 @@ public class OverlayViewModel: ObservableObject {
         refreshEditingRootNode()
     }
 
+    /// Whether the set at `index` matches what is plugged in right now. A set
+    /// naming a display that is not attached describes an arrangement that
+    /// cannot currently be applied.
+    public func isScreenSetAvailable(_ index: Int) -> Bool {
+        editingLayout?.screenSetIsAvailable(at: index, displays: displays) ?? false
+    }
+
+    /// The fallback set. It takes no monitors and cannot be deleted, so that a
+    /// layout always has something that applies whatever is plugged in.
+    public func isDefaultScreenSet(_ index: Int) -> Bool {
+        index == Layout.defaultScreenSetIndex
+    }
+
+    /// What a screen set is called: the displays it covers.
+    ///
+    /// "Set 2" says nothing about when it applies. Naming a set after its
+    /// screens is the whole point — that is what decides which one is used.
+    public func screenSetTitle(_ index: Int) -> String {
+        guard let layout = editingLayout else { return "Set \(index + 1)" }
+        return screenSetTitle(index, in: layout)
+    }
+
+    /// The same, for any layout rather than only the one being edited.
+    ///
+    /// Every layout's card names its own sets, and all but one of the cards on
+    /// screen belong to a layout that is not being edited — so this cannot read
+    /// `editingLayout` the way the scope bar it replaces could.
+    public func screenSetTitle(_ index: Int, in layout: Layout) -> String {
+        guard let set = layout.screenSets[safe: index] else {
+            return "Set \(index + 1)"
+        }
+        guard index != Layout.defaultScreenSetIndex else { return "Any display" }
+
+        let ordered = set.layouts.keys.sorted { a, b in
+            if a == ScreenConfig.primaryKey { return true }
+            if b == ScreenConfig.primaryKey { return false }
+            return a < b
+        }
+        let names = ordered.map { key in
+            key == ScreenConfig.primaryKey ? primaryDisplayLabel : key
+        }
+        return names.isEmpty ? "Set \(index + 1)" : names.joined(separator: " + ")
+    }
+
+    /// What to call `$PRIMARY` in a title — the main display's own name when we
+    /// know it, since "$PRIMARY" means nothing to a reader.
+    private var primaryDisplayLabel: String {
+        displays.first(where: { $0.isMain })?.name ?? "Primary display"
+    }
+
+    /// Whether a set of `layout` matches what is plugged in right now.
+    public func isScreenSetAvailable(_ index: Int, in layout: Layout) -> Bool {
+        layout.screenSetIsAvailable(at: index, displays: displays)
+    }
+
+    /// Which set a layout's card should name.
+    ///
+    /// For the layout being edited that is whichever set is selected. For the
+    /// rest it is the set that would actually apply if you triggered them now —
+    /// the most specific one whose displays are all attached — because a card
+    /// naming a set its layout would not use would simply be wrong. Ties go to
+    /// the earlier set, and the fallback always qualifies, so there is always
+    /// an answer.
+    public func displayedScreenSetIndex(for layout: Layout) -> Int {
+        if layout.id == editingLayout?.id { return selectedScreenSetIndex }
+        let available = layout.screenSets.indices.filter {
+            layout.screenSetIsAvailable(at: $0, displays: displays)
+        }
+        return available.sorted { a, b in
+            let ca = layout.screenSets[a].requiredDisplayNames.count
+            let cb = layout.screenSets[b].requiredDisplayNames.count
+            if ca != cb { return ca > cb }
+            return a < b
+        }.first ?? Layout.defaultScreenSetIndex
+    }
+
+    /// Monitors that can be taken out of a set: everything but the primary,
+    /// which every set needs.
+    public func removableMonitorKeys(inScreenSetAt index: Int) -> [String] {
+        guard let set = editingLayout?.screenSets[safe: index] else { return [] }
+        return set.requiredDisplayNames.sorted()
+    }
+
+    /// Screen sets a monitor can be added to — everything but the fallback.
+    public var screenSetIndicesAcceptingMonitors: [Int] {
+        guard let layout = editingLayout else { return [] }
+        return layout.screenSets.indices.filter { $0 != Layout.defaultScreenSetIndex }
+    }
+
     public func addMonitorToScreenSet(_ displayName: String) {
-        guard let layout = editingLayout,
-              let screenSet = layout.screenSets[safe: selectedScreenSetIndex] else { return }
+        addMonitor(displayName, toScreenSetAt: selectedScreenSetIndex)
+    }
+
+    /// Add an attached display to one screen set.
+    ///
+    /// Refuses the fallback: that set is the primary display alone, and it is
+    /// what a layout falls back to when nothing else matches — giving it a
+    /// second monitor would mean it no longer always applied.
+    ///
+    /// Refuses a display that is not attached, because its name is only known
+    /// while it is plugged in.
+    public func addMonitor(_ displayName: String, toScreenSetAt index: Int) {
+        guard index != Layout.defaultScreenSetIndex,
+              connectedDisplayNames.contains(displayName),
+              let layout = editingLayout,
+              let screenSet = layout.screenSets[safe: index] else { return }
 
         // The layout has one stack across all its displays, so a new monitor
         // starts empty — unless nothing holds the stack yet.
@@ -746,10 +849,11 @@ public class OverlayViewModel: ObservableObject {
         guard let updated = layout.addingDisplay(
             key: displayName,
             defaultNode: defaultNode,
-            toScreenSetAt: selectedScreenSetIndex
+            toScreenSetAt: index
         ) else { return }
 
         syncEditingLayout(updated)
+        selectedScreenSetIndex = index
         selectedMonitorKey = displayName
         refreshEditingRootNode()
         // Adding a display is a real change; it was previously left unsaved.
@@ -757,15 +861,47 @@ public class OverlayViewModel: ObservableObject {
         persistLayouts()
     }
 
+    /// A new screen set covering every screen attached right now.
+    ///
+    /// This is how a multi-monitor arrangement gets started: the fallback will
+    /// not take monitors, so there has to be somewhere else for the first one
+    /// to go. The stack sits on the main display and the rest start empty, the
+    /// same as adding monitors one at a time would produce.
+    public func addScreenSetForCurrentDisplays() {
+        guard var layout = editingLayout else { return }
+
+        var layouts: [String: LayoutNode] = [ScreenConfig.primaryKey: .stackAll()]
+        for display in displays where !display.isMain {
+            layouts[display.name] = .empty()
+        }
+
+        layout.screenSets.append(ScreenConfig(layouts: layouts))
+        syncEditingLayout(layout)
+        selectedScreenSetIndex = layout.screenSets.count - 1
+        selectedMonitorKey = ScreenConfig.primaryKey
+        refreshEditingRootNode()
+        layoutManager.updateLayout(layout)
+        persistLayouts()
+    }
+
     public func removeMonitorFromScreenSet(_ key: String) {
+        removeMonitor(key, fromScreenSetAt: selectedScreenSetIndex)
+    }
+
+    /// Take a display out of one screen set. The primary stays: every set needs
+    /// somewhere to put windows when only the main screen is attached.
+    public func removeMonitor(_ key: String, fromScreenSetAt index: Int) {
         guard key != ScreenConfig.primaryKey,
-              var layout = editingLayout,
-              let updated = layout.removingDisplay(key: key, fromScreenSetAt: selectedScreenSetIndex) else { return }
+              let layout = editingLayout,
+              let updated = layout.removingDisplay(key: key, fromScreenSetAt: index) else { return }
         syncEditingLayout(updated)
         if selectedMonitorKey == key {
             selectedMonitorKey = ScreenConfig.primaryKey
         }
         refreshEditingRootNode()
+        // Was previously left unsaved, unlike adding one.
+        layoutManager.updateLayout(updated)
+        persistLayouts()
     }
 
     // MARK: - Screen Sets
@@ -778,12 +914,16 @@ public class OverlayViewModel: ObservableObject {
         refreshEditingRootNode()
     }
 
+    /// Remove a screen set. The fallback is refused by the model, so a layout
+    /// can never be left with nothing that applies.
     public func removeScreenSet(at index: Int) {
-        guard var layout = editingLayout, layout.screenSets.count > 1 else { return }
-        layout.screenSets.remove(at: index)
-        syncEditingLayout(layout)
-        selectedScreenSetIndex = min(selectedScreenSetIndex, layout.screenSets.count - 1)
+        guard let layout = editingLayout,
+              let updated = layout.removingScreenSet(at: index) else { return }
+        syncEditingLayout(updated)
+        selectedScreenSetIndex = min(selectedScreenSetIndex, updated.screenSets.count - 1)
         refreshEditingRootNode()
+        layoutManager.updateLayout(updated)
+        persistLayouts()
     }
 
     private func syncEditingLayout(_ layout: Layout) {

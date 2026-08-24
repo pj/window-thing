@@ -655,10 +655,16 @@ public class LayoutManager: LayoutManaging {
     // MARK: - Layout Loading
 
     public func loadLayouts(from config: AppConfig) {
-        // Repair the one-stack-per-screen-set invariant on the way in. Older
-        // versions could write a second stack — notably when adding a display,
-        // which used to default the new monitor to a full stack.
-        layouts = config.layouts.map { $0.deduplicatingStacks() }
+        // Repair two invariants on the way in.
+        //
+        // One stack per screen set: older versions could write a second — notably
+        // when adding a display, which used to default the new monitor to a full
+        // stack.
+        //
+        // And a fallback screen set in front. Layouts written before that
+        // existed fell back to a stack synthesised at apply time, which nothing
+        // could see or edit; normalizing turns it into a real set.
+        layouts = config.layouts.map { $0.deduplicatingStacks().normalizingScreenSets() }
 
         // Restore lastUsedLayout from UserDefaults
         if let uuidString = defaults.string(forKey: "lastUsedLayoutId"),

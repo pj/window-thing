@@ -87,6 +87,11 @@ final class SpaceOverlayWindow: NSWindow {
             rootView: SpaceOverlayView(
                 viewModel: viewModel,
                 monitorKey: monitorKey,
+                // The window covers the whole screen frame, notch included, and
+                // a borderless NSHostingView gets no safe area of its own — so
+                // the inset has to be handed in or the top of the chrome ends
+                // up behind the camera housing.
+                safeAreaTop: screen.safeAreaInsets.top,
                 dismiss: dismissAll
             )
         )
@@ -492,10 +497,14 @@ struct SpaceOverlayView: View {
     @ObservedObject var viewModel: OverlayViewModel
     /// The screen set key this overlay edits — its own screen, not a cursor.
     let monitorKey: String
+    /// How far the notch reaches down this screen. Zero on every screen without
+    /// one, so the chrome sits flush against the top edge as before.
+    let safeAreaTop: CGFloat
     let dismiss: () -> Void
 
     @Environment(\.colorScheme) private var scheme
 
+    @State private var floatingCloseHovering = false
     @State private var dropTarget: NodePath?
     @State private var hoveredPath: NodePath?
 
@@ -582,8 +591,23 @@ struct SpaceOverlayView: View {
                 .foregroundColor(.primary)
 
             if let name = display?.name {
-                Button {
-                    viewModel.addMonitorToScreenSet(name)
+                // A choice of where it goes, rather than silently landing in
+                // whichever set happens to be selected. The fallback is not
+                // among the options: it is the primary display alone, and it
+                // has to stay that way to always apply.
+                Menu {
+                    Button("New set with all attached displays") {
+                        viewModel.addScreenSetForCurrentDisplays()
+                    }
+                    let targets = viewModel.screenSetIndicesAcceptingMonitors
+                    if !targets.isEmpty {
+                        Divider()
+                        ForEach(targets, id: \.self) { index in
+                            Button("Add to Set \(index + 1)") {
+                                viewModel.addMonitor(name, toScreenSetAt: index)
+                            }
+                        }
+                    }
                 } label: {
                     Text("Add \(name) to this layout")
                         .font(.system(size: 13, weight: .medium))
@@ -593,7 +617,11 @@ struct SpaceOverlayView: View {
                         .background(Capsule().fill(Color.accentColor.opacity(0.35)))
                         .overlay(Capsule().strokeBorder(Color.accentColor, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Add \(name) to this layout")
+                .accessibilityIdentifier("display.add.\(name)")
             }
         }
     }
@@ -684,7 +712,15 @@ struct SpaceOverlayView: View {
     /// How far the floating chrome reaches into a pane. Only panes touching the
     /// top of the screen are affected; everything lower gets nothing.
     private func chromeOverlap(for slot: TileSlot) -> CGFloat {
-        let barBottom: CGFloat = showsScopeBar ? 152 : 100
+        // Only the primary screen carries the bar. Elsewhere the close button
+        // is the whole of the chrome, and it is a small control in the corner
+        // rather than a band across the top — pushing every top pane down for
+        // it would cost far more room than it occupies.
+        // The band's own height: 12 top padding + a card + 12 bottom. Panes
+        // run underneath it, so their contents start below it instead.
+        let barBottom: CGFloat = showsLayoutBar
+            ? LayoutSwitcherBar.height(topInset: safeAreaTop)
+            : 0
         return max(0, barBottom - slot.rect.minY)
     }
 
@@ -743,24 +779,148 @@ struct SpaceOverlayView: View {
 
     // MARK: - Chrome
 
-    /// Only screen sets remain worth choosing here — each monitor now has its
-    /// own overlay, so it never needs selecting.
-    private var showsScopeBar: Bool {
-        (viewModel.editingLayout?.screenSets.count ?? 0) > 1
+    /// The bar is drawn on the primary display only.
+    ///
+    /// The surface puts a window on every screen, and repeating the bar on each
+    /// one read as per-display state — which it is not. Switching layout is
+    /// global, so showing the same control on three screens invited the idea
+    /// that each screen had its own. A secondary screen is there to show that
+    /// display's panes; it gets those and the close button, nothing else.
+    private var showsLayoutBar: Bool {
+        viewModel.editingLayout != nil && monitorKey == ScreenConfig.primaryKey
     }
 
+    /// Close and the layout bar are laid out independently: the bar is centred
+    /// at the top, close is pinned to the corner. Stacking them in one VStack
+    /// tied close's position to the bar's width, and the bar is not on every
+    /// screen while close is.
+    /// The bar is a band across the top, not an object hovering over the
+    /// canvas. It floated at first, as a rounded, shadowed card inset from the
+    /// edges — which read as something detached from the editor rather than
+    /// part of its frame, and left an awkward strip of canvas showing above it.
+    /// Flush to the top edge, full width, with a hairline under it, it reads as
+    /// the editor's own toolbar and the panes pass beneath it.
     private func chrome(tiles: [TileSlot]) -> some View {
-        VStack(spacing: 12) {
-            LayoutSwitcherBar(viewModel: viewModel, onClose: dismiss)
-                .padding(.top, 24)
-
-            if showsScopeBar {
-                ScopeBar(viewModel: viewModel)
+        ZStack(alignment: .top) {
+            if showsLayoutBar {
+                VStack(spacing: 0) {
+                    LayoutSwitcherBar(
+                        viewModel: viewModel,
+                        topInset: safeAreaTop,
+                        onClose: dismiss
+                    )
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
             }
 
-            Spacer(minLength: 0)
+            // The screens with no band. Close leads, and the set chip follows
+            // it in the same row: both belong at the top left, and laid out
+            // separately they landed on top of each other.
+            if !showsLayoutBar {
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        closeButton
+                        if showsMonitorSetChip {
+                            monitorSetChip
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 24 + safeAreaTop)
+                .padding(.leading, 24)
+            }
         }
         .allowsHitTesting(true)
+    }
+
+    /// The close button for the screens with no band to carry one.
+    ///
+    /// On the primary it lives at the band's leading edge instead. Here there
+    /// is nothing behind it, so it needs its own ground and a shadow to stay
+    /// legible over whatever the canvas is showing.
+    private var closeButton: some View {
+        Button(action: dismiss) {
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.primary.opacity(0.75))
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
+                )
+                // Brighter rim rather than a brighter fill: this one sits on
+                // its own ground over the canvas, and lightening the fill made
+                // it look disabled against the blur rather than hovered.
+                .overlay(
+                    Circle().strokeBorder(
+                        Color.primary.opacity(floatingCloseHovering ? 0.45 : 0.12),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+        }
+        .buttonStyle(.plain)
+        .onHover { floatingCloseHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: floatingCloseHovering)
+        .help("Close (esc)")
+        .accessibilityLabel("Close layout surface")
+        .accessibilityIdentifier("surface.close")
+    }
+
+    /// Shown on the screens the bar is not on, and only when this screen is
+    /// actually part of the set. When it is not, `unmappedDisplayNotice` is
+    /// already on screen offering to add it, and two controls saying opposite
+    /// things about the same display would be worse than one.
+    private var showsMonitorSetChip: Bool {
+        viewModel.editingLayout != nil
+            && monitorKey != ScreenConfig.primaryKey
+            && root != nil
+    }
+
+    /// Which set this screen belongs to, and the way out of it.
+    ///
+    /// Removing a monitor belongs here rather than in the layout bar: the thing
+    /// being removed is this screen, and this is the screen. From a card on
+    /// another display you would be picking a display name off a list to
+    /// operate on a screen you cannot see.
+    private var monitorSetChip: some View {
+        let setIndex = viewModel.selectedScreenSetIndex
+        let removable = viewModel.removableMonitorKeys(inScreenSetAt: setIndex)
+            .contains(monitorKey)
+
+        return Menu {
+            Button("Remove This Display from the Set", role: .destructive) {
+                viewModel.removeMonitor(monitorKey, fromScreenSetAt: setIndex)
+            }
+            .disabled(!removable)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "display")
+                    .font(.system(size: 10, weight: .medium))
+                Text(viewModel.screenSetTitle(setIndex))
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundColor(.primary.opacity(0.85))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+        .help("This display is part of “\(viewModel.screenSetTitle(setIndex))”")
+        .accessibilityLabel("Monitor set for this display")
+        .accessibilityIdentifier("display.screenSet")
     }
 
     // MARK: - Window actions
@@ -985,6 +1145,106 @@ private struct CellView: View {
     let onSplit: (SplitAxis) -> Void
     let onDelete: () -> Void
 
+    /// Owned here rather than in the chooser: the field is in the band and the
+    /// list it filters is in the content, and they are siblings.
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+
+    /// Only a pane showing a chooser has anything to search. The stack shows
+    /// what has landed in it, and an empty pane shows a hint.
+    private var showsChooser: Bool {
+        !windows.isEmpty && slot.node.type != .stack
+    }
+
+    /// The pane's footer: its controls, and the search for its chooser.
+    private var paneBar: some View {
+        HStack(spacing: 8) {
+            CellControls(
+                addressLabel: slot.addressLabel,
+                node: slot.node,
+                canDelete: !slot.path.isRoot,
+                cellSize: slot.rect.size,
+                onSetType: onSetType,
+                onSplit: onSplit,
+                onDelete: onDelete
+            )
+
+            if showsChooser {
+                searchField
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.15))
+                .frame(height: 1)
+        }
+    }
+
+    /// Moved out of the chooser's scrolling list, where it scrolled away with
+    /// the results it was filtering.
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.primary.opacity(0.5))
+
+            TextField("Search apps and windows", text: $query)
+                .accessibilityLabel("Search apps and windows")
+                .accessibilityIdentifier("chooser.search")
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(.primary)
+                .focused($searchFocused)
+                .onSubmit { chooseFirstMatch() }
+
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(.primary.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(Color.primary.opacity(0.08)))
+        .overlay(
+            Capsule().strokeBorder(
+                searchFocused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.15),
+                lineWidth: searchFocused ? 2 : 1
+            )
+        )
+        // Lets the window stand down from treating keystrokes as commands.
+        .onChange(of: searchFocused) { focused in onTextFocusChanged(focused) }
+        .onDisappear { onTextFocusChanged(false) }
+        // The window is retained between showings, so this would otherwise
+        // carry a stale query over from last time.
+        .onChange(of: sessionID) { _ in query = "" }
+    }
+
+    /// Return picks the obvious result: the single matching window if the query
+    /// narrowed to one, otherwise the first app still standing.
+    private func chooseFirstMatch() {
+        let matches = ChooserMatch.filtered(
+            ChooserMatch.groups(apps: runningApps, windows: windows),
+            query: query
+        )
+        guard let first = matches.first else { return }
+        if matches.count == 1, first.windows.count == 1 {
+            onChoose(first.windows[0])
+        } else {
+            onChooseApp(first.app)
+        }
+    }
+
     private var borderOpacity: Double {
         if isDropTarget { return 0.95 }
         if isHovered { return 0.6 }
@@ -1003,26 +1263,20 @@ private struct CellView: View {
                 )
                 .allowsHitTesting(false)
 
-            // Even inset all round so the preview reads as the pane itself.
-            // The pane bar floats over it, as the controls are meant to — but
-            // the layout bar is opaque, so top panes inset past it instead.
-            content
-                .padding(EdgeInsets(top: 30 + topInset, leading: 30, bottom: 30, trailing: 30))
+            // The band is part of the pane now, so the content sits above it
+            // rather than behind it. Top panes still inset past the layout bar,
+            // which is a separate opaque thing over them.
+            VStack(spacing: 0) {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(EdgeInsets(top: 30 + topInset, leading: 30, bottom: 12, trailing: 30))
 
-            VStack {
-                Spacer()
-                CellControls(
-                    addressLabel: slot.addressLabel,
-                    node: slot.node,
-                    canDelete: !slot.path.isRoot,
-                    cellSize: slot.rect.size,
-                    onSetType: onSetType,
-                    onSplit: onSplit,
-                    onDelete: onDelete
-                )
+                paneBar
             }
-            .padding(12)
         }
+        // Clips the band to the pane's own bottom corners, so it ends where the
+        // pane ends instead of squaring off inside a rounded box.
+        .clipShape(RoundedRectangle(cornerRadius: 18))
         .animation(.easeOut(duration: 0.12), value: isDropTarget)
     }
 
@@ -1047,8 +1301,7 @@ private struct CellView: View {
                 onChooseApp: onChooseApp,
                 onChooseWindow: onChoose,
                 onChooseEmpty: onChooseEmpty,
-                onTextFocusChanged: onTextFocusChanged,
-                sessionID: sessionID
+                query: query
             )
         }
     }
@@ -1076,6 +1329,52 @@ private struct EmptyCellHint: View {
             }
         }
         .foregroundColor(.primary.opacity(0.45))
+    }
+}
+
+/// Grouping and filtering for the chooser.
+///
+/// Lifted out of `PaneChooser` when the search field moved into the pane bar.
+/// The field and the list it filters now live in different views — the bar and
+/// the pane's content — and both need the same answer about what matches, so
+/// neither can own it.
+private enum ChooserMatch {
+    struct Group: Identifiable {
+        let app: RunningAppInfo
+        let windows: [WTWindow]
+        var id: String { app.bundleId ?? app.name }
+    }
+
+    /// One box per running app — including apps with nothing open, so a pane
+    /// can still be pinned to an app that isn't showing a window right now.
+    /// Apps with windows sort first, since those are what you're usually after.
+    static func groups(apps: [RunningAppInfo], windows: [WTWindow]) -> [Group] {
+        apps
+            .map { app in Group(app: app, windows: windows.filter { belongs($0, to: app) }) }
+            .sorted { lhs, rhs in
+                if lhs.windows.isEmpty != rhs.windows.isEmpty { return !lhs.windows.isEmpty }
+                return lhs.app.name.localizedCaseInsensitiveCompare(rhs.app.name) == .orderedAscending
+            }
+    }
+
+    /// An app matches by name — keeping all its windows — or by any of its
+    /// window titles, in which case only the matching windows are shown.
+    static func filtered(_ groups: [Group], query: String) -> [Group] {
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !needle.isEmpty else { return groups }
+
+        return groups.compactMap { group in
+            if group.app.name.lowercased().contains(needle) { return group }
+            let hits = group.windows.filter { $0.title.lowercased().contains(needle) }
+            return hits.isEmpty ? nil : Group(app: group.app, windows: hits)
+        }
+    }
+
+    private static func belongs(_ window: WTWindow, to app: RunningAppInfo) -> Bool {
+        if let bundleId = app.bundleId, let windowBundleId = window.bundleId {
+            return windowBundleId == bundleId
+        }
+        return window.application.localizedCaseInsensitiveCompare(app.name) == .orderedSame
     }
 }
 
@@ -1135,13 +1434,10 @@ private struct CellControls: View {
                 fullControls
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        // Solid, matching the layout bar: the controls need a consistent ground
-        // to read against, and the preview behind them is arbitrary content.
-        .background(Capsule().fill(Color(nsColor: .windowBackgroundColor)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-        .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+        // No ground of its own any more. These controls sit in the pane's
+        // bottom band, which supplies the background and the edge — a capsule
+        // with a shadow floating inside the pane read as a separate object
+        // hovering over the content rather than as the pane's own footer.
     }
 
     private var separator: some View {
@@ -1446,13 +1742,10 @@ private struct PaneChooser: View {
     let onChooseApp: (RunningAppInfo) -> Void
     let onChooseWindow: (WTWindow) -> Void
     let onChooseEmpty: () -> Void
-    /// Lets the window stand down from treating keystrokes as commands.
-    let onTextFocusChanged: (Bool) -> Void
-    /// Changes on each showing; the query is cleared when it does.
-    let sessionID: Int
-
-    @State private var query = ""
-    @FocusState private var searchFocused: Bool
+    /// What the pane bar's search field currently holds. Owned by `CellView`:
+    /// the field lives in the bar now, and the list it filters lives here, so
+    /// neither can be the one holding the state.
+    let query: String
 
     private let spacing: CGFloat = 12
     /// Padding inside an app box, both sides.
@@ -1474,8 +1767,6 @@ private struct PaneChooser: View {
                 // measured at 44 app groups and 51 window tiles for two panes,
                 // most of them scrolled out of sight.
                 LazyVStack(spacing: spacing) {
-                    searchField
-
                     EmptyChoiceBox(isCurrent: isEmpty)
                         .onTapGesture(perform: onChooseEmpty)
 
@@ -1508,9 +1799,6 @@ private struct PaneChooser: View {
                 .frame(minHeight: geo.size.height, alignment: .center)
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            // The window is retained between showings, so this state would
-            // otherwise carry a stale query over from last time.
-            .onChange(of: sessionID) { _ in query = "" }
         }
     }
 
@@ -1567,99 +1855,15 @@ private struct PaneChooser: View {
 
     // MARK: - Search
 
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.primary.opacity(0.5))
-
-            TextField("Search apps and windows", text: $query)
-                .accessibilityLabel("Search apps and windows")
-                .accessibilityIdentifier("chooser.search")
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundColor(.primary)
-                .focused($searchFocused)
-                .onSubmit { chooseFirstMatch() }
-
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(.primary.opacity(0.4))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Capsule().fill(Color.primary.opacity(0.08)))
-        .overlay(
-            Capsule().strokeBorder(
-                searchFocused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.15),
-                lineWidth: searchFocused ? 2 : 1
-            )
-        )
-        .onChange(of: searchFocused) { focused in
-            onTextFocusChanged(focused)
-        }
-        .onDisappear { onTextFocusChanged(false) }
-    }
-
-    /// Return picks the obvious result: the single matching window if the query
-    /// narrowed to one, otherwise the first app still standing.
-    private func chooseFirstMatch() {
-        let matches = filteredGroups
-        guard let first = matches.first else { return }
-        if matches.count == 1, first.windows.count == 1 {
-            onChooseWindow(first.windows[0])
-        } else {
-            onChooseApp(first.app)
-        }
-    }
-
-    /// An app matches by name — keeping all its windows — or by any of its
-    /// window titles, in which case only the matching windows are shown.
-    private var filteredGroups: [AppGroup] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !needle.isEmpty else { return groups }
-
-        return groups.compactMap { group in
-            if group.app.name.lowercased().contains(needle) { return group }
-            let hits = group.windows.filter { $0.title.lowercased().contains(needle) }
-            return hits.isEmpty ? nil : AppGroup(app: group.app, windows: hits)
-        }
-    }
-
     // MARK: - Grouping
 
-    private struct AppGroup: Identifiable {
-        let app: RunningAppInfo
-        let windows: [WTWindow]
-        var id: String { app.bundleId ?? app.name }
-    }
+    private typealias AppGroup = ChooserMatch.Group
 
-    /// One box per running app — including apps with nothing open, so a pane can
-    /// still be pinned to an app that isn't showing a window right now. Apps
-    /// with windows sort first, since those are what you're usually after.
-    private var groups: [AppGroup] {
-        apps
-            .map { app in AppGroup(app: app, windows: windows(of: app)) }
-            .sorted { lhs, rhs in
-                if lhs.windows.isEmpty != rhs.windows.isEmpty { return !lhs.windows.isEmpty }
-                return lhs.app.name.localizedCaseInsensitiveCompare(rhs.app.name) == .orderedAscending
-            }
-    }
-
-    private func windows(of app: RunningAppInfo) -> [WTWindow] {
-        windows.filter { window in
-            if let bundleId = app.bundleId, let windowBundleId = window.bundleId {
-                return windowBundleId == bundleId
-            }
-            return window.application.localizedCaseInsensitiveCompare(app.name) == .orderedSame
-        }
+    private var filteredGroups: [AppGroup] {
+        ChooserMatch.filtered(
+            ChooserMatch.groups(apps: apps, windows: windows),
+            query: query
+        )
     }
 
     /// Mirrors `LayoutManager.windowMatches` for the app-level fields the
@@ -2014,12 +2218,89 @@ private struct WindowTile: View {
 /// context menu.
 private struct LayoutSwitcherBar: View {
     @ObservedObject var viewModel: OverlayViewModel
+    /// How far the notch reaches down this screen. The band's background still
+    /// runs to the very top edge — it is the band's *contents* that move down,
+    /// so nothing is lost behind the camera housing and the band still reads as
+    /// attached to the top of the screen rather than floating below it.
+    let topInset: CGFloat
     let onClose: () -> Void
 
+    @State private var closeHovering = false
+    @State private var addHovering = false
+
+    /// Width reserved for the close button, and for the empty space opposite
+    /// it. See `body` for why the second one exists.
+    private static let controlWidth: CGFloat = 34
+
+    /// What `chromeOverlap` reserves: padding above and below, one card, and
+    /// whatever the notch takes. Declared here so the two cannot drift apart —
+    /// when they did, panes either started under the band or left a gap.
+    static func height(topInset: CGFloat) -> CGFloat {
+        12 + topInset + LayoutCard.cardHeight + 12
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
+            closeButton
+
+            Spacer(minLength: 12)
+
+            // Shrink to fit when the layouts fit, scroll when they do not. The
+            // cards are deliberately large enough to read the layout's shape
+            // off, so five or six fill a laptop screen — shrinking them to make
+            // room would give up the only thing the redesign bought.
+            ViewThatFits(in: .horizontal) {
+                cardRow
+                ScrollView(.horizontal, showsIndicators: false) { cardRow }
+            }
+
+            Spacer(minLength: 12)
+
+            // Empty, and exactly as wide as the close button opposite. Without
+            // it the cards centre on the space left over beside the button
+            // rather than on the band, which reads as very slightly off and is
+            // worse than an obvious offset because it looks like a mistake.
+            Color.clear
+                .frame(width: Self.controlWidth, height: 1)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12 + topInset)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        // Opaque and full width, so the band is the editor's own frame rather
+        // than another translucent layer floating in the stack.
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.15))
+                .frame(height: 1)
+        }
+    }
+
+    /// Top-aligned with the cards rather than centred on the band: centred, it
+    /// drifted to the middle of a 168pt-tall row and stopped reading as the
+    /// window's own close button.
+    private var closeButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.primary.opacity(0.75))
+                .frame(width: Self.controlWidth, height: Self.controlWidth)
+                .background(Circle().fill(Color.primary.opacity(closeHovering ? 0.18 : 0.08)))
+        }
+        .buttonStyle(.plain)
+        .onHover { closeHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: closeHovering)
+        .help("Close (esc)")
+        .accessibilityLabel("Close layout surface")
+        .accessibilityIdentifier("surface.close")
+    }
+
+    private var cardRow: some View {
+        HStack(alignment: .top, spacing: 12) {
             ForEach(Array(viewModel.layouts.enumerated()), id: \.element.id) { index, layout in
-                LayoutPill(
+                LayoutCard(
                     viewModel: viewModel,
                     layout: layout,
                     index: index,
@@ -2027,40 +2308,43 @@ private struct LayoutSwitcherBar: View {
                 )
             }
 
-            Button {
-                viewModel.addLayout()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .frame(width: 30, height: 30)
-                    .background(Circle().fill(Color.primary.opacity(0.1)))
-            }
-            .buttonStyle(.plain)
-            .help("New layout")
-            .accessibilityLabel("New layout")
-            .accessibilityIdentifier("layout.add")
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.primary.opacity(0.7))
-                    .frame(width: 30, height: 30)
-                    .background(Circle().fill(Color.primary.opacity(0.1)))
-            }
-            .buttonStyle(.plain)
-            .help("Close (esc)")
-            .accessibilityLabel("Close layout surface")
-            .accessibilityIdentifier("surface.close")
+            addButton
         }
-        .padding(8)
-        // Opaque, not a tint: the bar reads as a fixed object floating over the
-        // canvas rather than another translucent layer in the stack.
-        .background(Capsule().fill(Color(nsColor: .windowBackgroundColor)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-        .shadow(color: .black.opacity(0.55), radius: 22, y: 8)
+    }
+
+    /// Sized and aligned like a card rather than like a toolbar button, so the
+    /// row reads as "these layouts, and room for one more".
+    private var addButton: some View {
+        Button {
+            viewModel.addLayout()
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundColor(.primary.opacity(0.55))
+                .frame(width: 64, height: LayoutCard.cardHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(addHovering ? 0.14 : 0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            Color.primary.opacity(addHovering ? 0.22 : 0.0),
+                            lineWidth: 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        // Kept below a selected card's own weight, so hovering reads as
+        // reachable rather than as already chosen.
+        .onHover { addHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: addHovering)
+        .help("New layout")
+        .accessibilityLabel("New layout")
+        .accessibilityIdentifier("layout.add")
     }
 }
+
 
 /// Cursor feedback for a hover region.
 ///
@@ -2094,17 +2378,27 @@ private extension View {
     }
 }
 
-private struct LayoutPill: View {
+/// One layout, as a card: its shape, its shortcut, its name, and which monitor
+/// set it is showing.
+///
+/// This used to be a capsule with a 21x13 thumbnail. The thumbnail was too
+/// small to tell a two-column layout from a three-column one at a glance, which
+/// left the name doing all the work of identifying a layout whose whole point
+/// is its shape.
+private struct LayoutCard: View {
     @ObservedObject var viewModel: OverlayViewModel
     let layout: WTLayout
     let index: Int
     let isActive: Bool
 
-    @State private var deleteHovering = false
     @State private var nameHovering = false
-    @State private var pillHovering = false
+    @State private var cardHovering = false
     @State private var confirmingDelete = false
     @FocusState private var nameFocused: Bool
+
+    static let cardWidth: CGFloat = 178
+    static let cardHeight: CGFloat = 168
+    private static let previewSize = CGSize(width: 154, height: 96)
 
     /// Mirrors the dialog's state onto the view model so the window stands down
     /// while it is up. Routed through a Binding rather than set in the button
@@ -2123,7 +2417,7 @@ private struct LayoutPill: View {
     private var isRenaming: Bool { viewModel.renamingLayoutId == layout.id }
 
     var body: some View {
-        pill
+        card
             // Every operation is reachable here as well as from its own control.
             .contextMenu {
                 Button("Rename") { beginRename() }
@@ -2158,35 +2452,99 @@ private struct LayoutPill: View {
             }
     }
 
-    /// The whole capsule is the hit area — padding and all — not just the text.
     /// Single click applies the layout, double click renames it; declaring the
-    /// two-tap gesture first is what lets SwiftUI give it precedence. The key
-    /// chip and the trash sit inside and take their own clicks first.
+    /// two-tap gesture first is what lets SwiftUI give it precedence. The
+    /// delete button and the set menu sit inside and take their own clicks
+    /// first.
     @ViewBuilder
-    private var pill: some View {
+    private var card: some View {
         if isRenaming {
-            pillBody
+            cardBody
         } else {
-            pillBody
+            cardBody
                 .onTapGesture(count: 2) { beginRename() }
                 .onTapGesture { viewModel.selectLayout(at: index) }
         }
     }
 
-    private var pillBody: some View {
-        HStack(spacing: 8) {
-            // Preview, then the shortcut, then the name — the same order the
-            // menubar uses, so the two read alike.
-            layoutPreview
+    private var cardBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            preview
+            monitorSetMenu
+        }
+        .padding(10)
+        .frame(width: Self.cardWidth, height: Self.cardHeight, alignment: .top)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(cardFill))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(cardBorder), lineWidth: isActive ? 2.5 : 1)
+        )
+        // The delete control straddles the corner rather than sitting inside,
+        // so it never competes with the preview for width.
+        .overlay(alignment: .topLeading) {
+            deleteButton
+                // Hidden by clipping, never by opacity. `.opacity(0)` removes a
+                // view from the accessibility tree outright — that cost twelve
+                // interface assertions the last time it was tried here, and
+                // left the control undriveable and invisible to VoiceOver.
+                // Clipping keeps it addressable in both states.
+                //
+                // Revealing it cannot shift the bar, either: the card is a
+                // fixed size and this is an overlay on its corner, which is
+                // what made the old hover-revealed trash unworkable — that one
+                // resized the chip under the pointer and moved everything
+                // along the row as you swept across it.
+                .frame(width: showsDelete ? 18 : 0)
+                .clipped()
+                .offset(x: -7, y: -7)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onHover { cardHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: cardHovering)
+    }
 
-            keyChip
+    /// On the card being pointed at, and on the selected one. Four permanently
+    /// visible delete buttons made the bar read as though deleting layouts were
+    /// the main thing it was for.
+    private var showsDelete: Bool { cardHovering || isActive }
+
+    /// Selected outweighs hovered: a hovered card should look reachable, not
+    /// look chosen.
+    private var cardFill: Double {
+        if isRenaming || isActive { return 0.20 }
+        return cardHovering ? 0.13 : 0.06
+    }
+
+    private var cardBorder: Double {
+        if isActive { return 0.55 }
+        return cardHovering ? 0.22 : 0.10
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        // Baseline, not centre: the shortcut is 10pt against the name's 13pt,
+        // so centring them leaves the smaller text floating high.
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            keyBadge
 
             if isRenaming {
                 TextField("Name", text: $viewModel.renameDraft)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.primary)
-                    .frame(width: 110)
+                    // Explicit width, not the space the HStack happens to
+                    // leave. A plain TextField has no intrinsic width, so on a
+                    // fixed-width card it collapses to nothing — it is still in
+                    // the accessibility tree, still focusable in principle, and
+                    // completely unclickable, so the driver's click to focus it
+                    // landed on the card behind and every keystroke went
+                    // nowhere. The rename silently did not happen.
+                    .frame(width: Self.cardWidth - 60)
                     .focused($nameFocused)
                     .onSubmit { viewModel.commitRename() }
                     .onExitCommand { viewModel.cancelRename() }
@@ -2197,144 +2555,181 @@ private struct LayoutPill: View {
                     .accessibilityIdentifier("layout.nameField")
             } else {
                 Text(layout.name.isEmpty ? "Untitled" : layout.name)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     // Renaming is a double-click with nothing to suggest it.
                     // The tint is drawn as a background with negative insets so
-                    // revealing it cannot change the chip's width.
+                    // revealing it cannot change the card's width.
                     .background(
                         RoundedRectangle(cornerRadius: 4)
                             .fill(Color.primary.opacity(nameHovering ? 0.14 : 0))
-                            .padding(EdgeInsets(top: -2, leading: -5, bottom: -2, trailing: -5))
+                            .padding(EdgeInsets(top: -2, leading: -4, bottom: -2, trailing: -4))
                     )
                     .onHover { nameHovering = $0 }
                     .hoverCursor(.iBeam)
                     .help("Double-click to rename")
+
+                Spacer(minLength: 0)
             }
-
-            deleteButton
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Capsule().fill(Color.primary.opacity(capsuleFill)))
-        .overlay(
-            Capsule().strokeBorder(
-                Color.primary.opacity(capsuleBorder),
-                lineWidth: 1
-            )
-        )
-        .contentShape(Capsule())
-        // The whole capsule is the click target for selecting this layout, so
-        // the whole capsule is what lights up. Kept clearly below the selected
-        // chip's own weight, or hovering would read as having already switched.
-        .onHover { pillHovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: pillHovering)
     }
 
-    /// Selected outweighs hovered: a hovered chip should look reachable, not
-    /// look chosen.
-    private var capsuleFill: Double {
-        if isRenaming || isActive { return 0.22 }
-        return pillHovering ? 0.16 : 0.08
+    /// A plain badge rather than the drawn keycap it replaces. The keycap was a
+    /// menu button for a setting changed once, and it cost more width than the
+    /// name beside it.
+    private var keyBadge: some View {
+        Text(keyChipLabel)
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundColor(.primary.opacity(layout.quickKey?.isEmpty == false ? 0.85 : 0.45))
+            .help("Menu bar shortcut \(keyChipLabel) — right-click to change")
+            .accessibilityHidden(true)
     }
 
-    private var capsuleBorder: Double {
-        if isActive { return 0.5 }
-        return pillHovering ? 0.22 : 0.0
-    }
+    // MARK: Preview
 
-    /// A thumbnail of the layout's shape — literally the graphic the menubar
-    /// draws beside each layout, so the two agree.
+    /// The layout's shape, drawn by the same renderer the menubar menu uses so
+    /// that the two always agree.
     ///
-    /// The SwiftUI previews used elsewhere (MultiMonitorPreviewView) are built
-    /// for thumbnails several times this size: the stack's fanned cards have
-    /// floor sizes that stop scaling down, so at chip size every layout renders
-    /// as the same orange blob. This renderer is drawn for 16pt and stays
-    /// legible.
-    ///
-    /// Hidden from accessibility on purpose. It carries no information the
-    /// chip's own label doesn't already give, and every element added here
-    /// shows up in the interface tests' view of the surface.
-    private var layoutPreview: some View {
+    /// Not MultiMonitorPreviewView: that is built for thumbnails several times
+    /// this size, and its stack's fanned cards have floor sizes that stop
+    /// scaling down, so every layout came out as the same orange blob.
+    private var preview: some View {
         Image(nsImage: NSImage.layoutIcon(
             for: layout,
             size: NSSize(width: Self.previewSize.width, height: Self.previewSize.height)
         ))
         .renderingMode(.template)
-        .foregroundStyle(.primary.opacity(0.75))
+        .foregroundStyle(.primary.opacity(0.8))
+        .frame(width: Self.previewSize.width, height: Self.previewSize.height)
         .accessibilityHidden(true)
     }
 
-    /// Sized to sit inside the chip without setting its height: the name is
-    /// 14pt, so anything taller than this makes the capsule grow.
-    private static let previewSize = CGSize(width: 21, height: 13)
+    // MARK: Monitor set
 
-    /// Clicking the chip picks this layout's menu bar shortcut. When none is
-    /// set it falls back to showing the positional ⌘1–⌘9, which always works
-    /// inside this surface regardless of what's assigned here.
-    private var keyChip: some View {
-        Menu {
-            menuKeyItems
+    /// Which monitor set this layout is showing, and a menu to change it.
+    ///
+    /// Only selection lives here. Adding a display to a set happens on that
+    /// display's own overlay, where there is something to point at; taking one
+    /// out happens on the canvas. A set's membership is a property of the
+    /// screens, so editing it from a 178pt card was always the wrong place.
+    private var monitorSetMenu: some View {
+        let setIndex = viewModel.displayedScreenSetIndex(for: layout)
+        let available = viewModel.isScreenSetAvailable(setIndex, in: layout)
+
+        return Menu {
+            ForEach(layout.screenSets.indices, id: \.self) { i in
+                Button {
+                    viewModel.selectLayout(at: index)
+                    viewModel.selectScreenSet(i)
+                } label: {
+                    Label(
+                        viewModel.screenSetTitle(i, in: layout),
+                        systemImage: i == setIndex ? "checkmark" : ""
+                    )
+                }
+            }
+
+            Divider()
+
+            Button("New Set with Attached Displays") {
+                viewModel.selectLayout(at: index)
+                viewModel.addScreenSetForCurrentDisplays()
+            }
+
+            // The fallback is the primary display alone and is what a layout
+            // falls back to when nothing else matches, so it cannot be removed.
+            if setIndex != WTLayout.defaultScreenSetIndex {
+                Button("Delete This Set", role: .destructive) {
+                    viewModel.selectLayout(at: index)
+                    viewModel.removeScreenSet(at: setIndex)
+                }
+            }
         } label: {
-            keycap
+            // Icon and text only, and no menuIndicator(.hidden).
+            //
+            // A borderlessButton menu renders its label's content but discards
+            // any frame, background or border set on it, so the decoration
+            // hangs off the Menu below instead. It also would not draw a
+            // trailing chevron of our own — two attempts at one came out
+            // invisible — so the indicator is left to the system, which puts
+            // its own at the trailing edge of whatever width the Menu is
+            // given. That is why there is no .fixedSize() here: the Menu takes
+            // the card's width, and the indicator lands against its right edge
+            // where a pop-up button's belongs.
+            HStack(spacing: 5) {
+                Image(systemName: available ? "display" : "display.trianglebadge.exclamationmark")
+                    .font(.system(size: 10, weight: .medium))
+                Text(viewModel.screenSetTitle(setIndex, in: layout))
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundColor(.primary.opacity(available ? 0.85 : 0.45))
         }
         .menuStyle(.borderlessButton)
-        // Always shown. Nothing else marks the keycap as something you can
-        // open, and revealing it only on hover still left it undiscoverable
-        // until you happened to point at it.
-        .menuIndicator(.visible)
-        .fixedSize()
-        .hoverCursor(.pointingHand)
-        .help("Menu bar shortcut for this layout")
+        .frame(width: Self.cardWidth - 34, alignment: .leading)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.15))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.20), lineWidth: 1)
+        )
+        .help(setHelp(index: setIndex, available: available))
+        .accessibilityLabel("Monitor set for \(layout.name)")
+        .accessibilityIdentifier("layout.screenSet.\(layout.name)")
     }
 
-    /// A physical keycap. Three layers do the work: a dark base peeking out
-    /// below for thickness, a top-lit gradient face, and a bright rim.
-    private var keycap: some View {
-        let assigned = layout.quickKey?.isEmpty == false
-        return Text(keyChipLabel)
-            .font(.system(size: 11, weight: .bold, design: .rounded))
-            .foregroundColor(.primary.opacity(assigned ? 1 : 0.7))
-            .shadow(color: .black.opacity(0.6), radius: 0, y: 1)
-            .padding(.horizontal, 7)
-            .frame(minWidth: 26, minHeight: 22)
-            .background(
-                ZStack {
-                    // The key's side wall, visible under the front face.
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.black.opacity(0.6))
-                        .offset(y: 2)
-
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(
-                            LinearGradient(
-                                colors: assigned
-                                    ? [Color.primary.opacity(0.38), Color.primary.opacity(0.17)]
-                                    : [Color.primary.opacity(0.2), Color.primary.opacity(0.07)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-
-                    RoundedRectangle(cornerRadius: 5)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.primary.opacity(assigned ? 0.6 : 0.4),
-                                    Color.primary.opacity(0.12)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                }
-            )
-            // Leaves room for the base layer's 2pt offset.
-            .padding(.bottom, 2)
+    /// Says which displays a set needs, and whether they are here.
+    private func setHelp(index: Int, available: Bool) -> String {
+        guard index != WTLayout.defaultScreenSetIndex else {
+            return "The primary display on its own. Used whenever no other set matches."
+        }
+        guard let set = layout.screenSets[safe: index] else { return "Monitor set" }
+        let needed = set.requiredDisplayNames.sorted().joined(separator: ", ")
+        return available ? "Applies with: \(needed)" : "Not connected: needs \(needed)"
     }
 
-    /// Shared by the keycap's dropdown and the pill's context menu.
+    // MARK: Controls
+
+    /// Always present and always visible.
+    ///
+    /// A hover-revealed trash used to resize the chip under the pointer, which
+    /// shifted the whole bar as you moved across it; a card is a fixed size, so
+    /// the control can simply live in the corner. It must stay a real button —
+    /// an .accessibilityAction is not enough, because AXUIElementPerformAction
+    /// reports success on a custom action and does nothing, leaving VoiceOver
+    /// and anything driving the interface both stuck.
+    private var deleteButton: some View {
+        Button {
+            confirmingDeleteBinding.wrappedValue = true
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.primary.opacity(0.65))
+                .frame(width: 18, height: 18)
+                .background(
+                    Circle().fill(Color(nsColor: .windowBackgroundColor))
+                )
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.layouts.count <= 1)
+        .help("Delete this layout")
+        // Named, not just "button". VoiceOver announced every control in this
+        // surface identically, and nothing could address one from outside.
+        .accessibilityLabel("Delete layout \(layout.name)")
+        .accessibilityIdentifier("layout.delete.\(layout.name)")
+    }
+
+    /// Clicking picks this layout's menu bar shortcut. When none is set it
+    /// falls back to showing the positional ⌘1–⌘9, which always works inside
+    /// this surface regardless of what's assigned here.
     @ViewBuilder
     private var menuKeyItems: some View {
         Button {
@@ -2366,27 +2761,6 @@ private struct LayoutPill: View {
         (1...9).map(String.init) + "abcdefghijklmnopqrstuvwxyz".map(String.init)
     }
 
-    private var deleteButton: some View {
-        Button {
-            confirmingDeleteBinding.wrappedValue = true
-        } label: {
-            Image(systemName: "trash")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.primary.opacity(deleteHovering ? 1 : 0.4))
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(deleteHovering ? 0.18 : 0.0)))
-        }
-        .buttonStyle(.plain)
-        .onHover { deleteHovering = $0 }
-        .disabled(viewModel.layouts.count <= 1)
-        .opacity(viewModel.layouts.count <= 1 ? 0.25 : 1)
-        .help("Delete this layout")
-        // Named, not just "button". VoiceOver announced every control in this
-        // surface identically, and nothing could address one from outside.
-        .accessibilityLabel("Delete layout \(layout.name)")
-        .accessibilityIdentifier("layout.delete.\(layout.name)")
-    }
-
     private func beginRename() {
         viewModel.beginRename(layout)
     }
@@ -2397,48 +2771,3 @@ private struct LayoutPill: View {
         viewModel.updateLayoutMeta(updated)
     }
 }
-
-// MARK: - Scope bar
-
-/// Screen set and monitor selection. Only shown for layouts that actually have
-/// more than one of either — most layouts never see it.
-private struct ScopeBar: View {
-    @ObservedObject var viewModel: OverlayViewModel
-
-    var body: some View {
-        HStack(spacing: 8) {
-            if let sets = viewModel.editingLayout?.screenSets, sets.count > 1 {
-                ForEach(Array(sets.enumerated()), id: \.offset) { index, _ in
-                    chip(
-                        title: "Set \(index + 1)",
-                        active: viewModel.selectedScreenSetIndex == index,
-                        enabled: true
-                    ) { viewModel.selectScreenSet(index) }
-                }
-
-            }
-            // No monitor chips: every screen draws its own overlay now, so
-            // there's nothing left to switch between here.
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        // Matches the layout bar directly above it — they read as one cluster.
-        .background(Capsule().fill(Color(nsColor: .windowBackgroundColor)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-        .shadow(color: .black.opacity(0.5), radius: 16, y: 6)
-    }
-
-    private func chip(title: String, active: Bool, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: active ? .semibold : .regular))
-                .foregroundColor(.primary.opacity(enabled ? (active ? 1 : 0.7) : 0.35))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.primary.opacity(active ? 0.2 : 0.0)))
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-    }
-}
-

@@ -139,3 +139,81 @@ public extension Layout {
         return copy
     }
 }
+
+// MARK: - Availability
+
+public extension ScreenConfig {
+    /// The displays this set names, ignoring `$PRIMARY` — which matches
+    /// whatever the main display happens to be and so is always satisfied.
+    var requiredDisplayNames: Set<String> {
+        Set(layouts.keys.filter { $0 != ScreenConfig.primaryKey })
+    }
+
+    /// A set describes one particular arrangement of screens, so it only
+    /// applies when every screen it names is actually attached. A set built for
+    /// a desk with two externals means nothing on a laptop on its own.
+    func isAvailable(with displays: [Display]) -> Bool {
+        requiredDisplayNames.isSubset(of: Set(displays.map(\.name)))
+    }
+
+    /// Names the main display and nothing else — the shape of the fallback set.
+    ///
+    /// Not the same as *being* the fallback: a set is the fallback by position,
+    /// not by content, or the first monitor added to a new set would turn it
+    /// into an ordinary one and there would be no way to build one up.
+    var containsOnlyPrimary: Bool {
+        Set(layouts.keys) == [ScreenConfig.primaryKey]
+    }
+}
+
+// MARK: - The fallback screen set
+
+public extension Layout {
+    /// Where the fallback set lives. Always first, so "the default" is a
+    /// position rather than a flag in the file.
+    static var defaultScreenSetIndex: Int { 0 }
+
+    /// The primary display on its own, showing everything.
+    ///
+    /// A layout is a logical arrangement, and which set applies depends on what
+    /// is plugged in — so every layout needs one that always applies, or it
+    /// would be undefined on an unfamiliar set of screens. Every Mac has a main
+    /// display, which is why this one can never fail to match.
+    static var defaultScreenSet: ScreenConfig {
+        ScreenConfig(layouts: [ScreenConfig.primaryKey: .stackAll()])
+    }
+
+    /// Whether the first set is already a primary-only fallback.
+    var hasDefaultScreenSet: Bool {
+        screenSets.first?.containsOnlyPrimary ?? false
+    }
+
+    /// A copy that is guaranteed to start with a fallback set.
+    ///
+    /// Layouts written before this existed may lead with any arrangement, or
+    /// have none at all. Their sets are kept as they are, with a fallback put
+    /// in front — so a layout that used to fall back to a synthesised stack now
+    /// falls back to a set you can see and edit.
+    func normalizingScreenSets() -> Layout {
+        guard !hasDefaultScreenSet else { return self }
+        var copy = self
+        copy.screenSets.insert(Self.defaultScreenSet, at: Self.defaultScreenSetIndex)
+        return copy
+    }
+
+    /// Whether the set at `index` applies to the displays currently attached.
+    func screenSetIsAvailable(at index: Int, displays: [Display]) -> Bool {
+        guard index >= 0, index < screenSets.count else { return false }
+        return screenSets[index].isAvailable(with: displays)
+    }
+
+    /// A copy with a screen set removed. Refuses the fallback: without it a
+    /// layout would have nothing to fall back to on unfamiliar screens.
+    func removingScreenSet(at index: Int) -> Layout? {
+        guard index != Self.defaultScreenSetIndex,
+              index >= 0, index < screenSets.count else { return nil }
+        var copy = self
+        copy.screenSets.remove(at: index)
+        return copy
+    }
+}
