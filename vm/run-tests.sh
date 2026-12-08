@@ -571,6 +571,19 @@ run_tests() {
             log_error "Accessibility is not usable in the VM, so the interface tests cannot run."
             echo "$ax_report" | while read -r line; do log_info "  $line"; done
             log_info  ""
+            # Whether this is fixable from here depends on the image, so measure
+            # it rather than assert it: cirruslabs ships some base images with
+            # SIP off, and on those the grants above are written straight into
+            # TCC.db and no hand-approval is needed. Saying "SIP is on" when it
+            # is off sends you to System Settings to fix what is really a gap in
+            # grant-tcc-access.sh.
+            if [ "$(ssh_run "$ip" "csrutil status 2>/dev/null" | tr -d '\r')" = "System Integrity Protection status: disabled." ]; then
+                log_info  "SIP is off in this image, so this should have been granted from a script:"
+                log_info  "the gap is in vm/scripts/grant-tcc-access.sh, not on the VM's screen."
+                log_info  "Check that it writes a row for each client listed above."
+                log_info  ""
+                return 1
+            fi
             log_info  "SIP is on in this image, so this cannot be granted from a script."
             log_info  "On the VM's screen: System Settings > Privacy & Security > Accessibility"
             log_info  ""

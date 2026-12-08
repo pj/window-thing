@@ -121,6 +121,30 @@ sudo sqlite3 "$TCC_DB_SYSTEM" \
      VALUES('$SERVICE','$AX_DRIVER',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$TIMESTAMP);" \
     2>/dev/null && echo "  [ok] $AX_DRIVER (system)" || true
 
+# The app itself, keyed by bundle ID rather than by path.
+#
+# This is the one client System Settings would list, and on a VM that someone
+# approved by hand it is already in the database — which is why the omission
+# here was invisible for so long. A VM cloned fresh from a base image has no
+# such row, so every interface assertion fails on a surface that never opens.
+#
+# client_type 0 means the client string is a bundle ID: `open` hands the app to
+# launchd, which makes it its own responsible process and identifies it by
+# bundle rather than by executable path. The driver above is the opposite case,
+# exec'd directly and so matched on its path.
+#
+# Only possible while the system database is writable. With SIP on, this falls
+# through to the instructions at the end of the script.
+if [ "$SYSTEM_TCC_WRITABLE" = "true" ]; then
+    echo "App bundle:"
+    APP_BUNDLE_ID="com.windowthing.app"
+    [ -f "$TCC_DB_USER" ] && tcc_insert "$TCC_DB_USER" "$APP_BUNDLE_ID" 0
+    sudo sqlite3 "$TCC_DB_SYSTEM" \
+        "INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified) \
+         VALUES('$SERVICE','$APP_BUNDLE_ID',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$TIMESTAMP);" \
+        2>/dev/null && echo "  [ok] $APP_BUNDLE_ID (system)" || true
+fi
+
 # Also grant any already-compiled bundles (covers re-runs)
 while IFS= read -r -d '' TEST_BUNDLE; do
     TEST_BIN="$TEST_BUNDLE/Contents/MacOS/$(basename "$TEST_BUNDLE" .xctest)"

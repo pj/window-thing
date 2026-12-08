@@ -7,8 +7,17 @@
 # failing clearly when the disk is not attached.
 
 # Overridable, so a machine that keeps its VMs elsewhere needs no edit here.
-TART_HOME="${TART_HOME:-/Volumes/VMs/tart}"
+VM_STORE_DEFAULT="/Volumes/VMs/tart"
+TART_HOME="${TART_HOME:-$VM_STORE_DEFAULT}"
 export TART_HOME
+
+# Whether we are looking at the external disk by default or because someone said
+# so. It decides how suspicious to be below: see require_vm_store.
+if [ "$TART_HOME" = "$VM_STORE_DEFAULT" ]; then
+    VM_STORE_IS_DEFAULT=true
+else
+    VM_STORE_IS_DEFAULT=false
+fi
 
 # The volume the store sits on, which is what gets unplugged.
 VM_VOLUME="$(dirname "$TART_HOME")"
@@ -22,34 +31,43 @@ VM_VOLUME="$(dirname "$TART_HOME")"
 # and granting Accessibility to three clients by hand again.
 VM_GOLDEN="${VM_GOLDEN:-${VM_NAME:-macos-dev}-golden}"
 
-# Fail unless the store is really on the external disk.
+# Fail unless the store is really where it is supposed to be.
 #
-# Checking the directory exists is not enough. With the disk detached, anything
-# that writes to the path creates it on the boot drive instead — tart would then
-# start from an empty home and report no VMs, and macOS would refuse to mount the
-# real disk there later because the mount point is occupied. So compare device
-# numbers: same device as `/` means we are looking at a stray directory, not the
-# disk.
+# For the default location, checking the directory exists is not enough. With the
+# disk detached, anything that writes to the path creates it on the boot drive
+# instead — tart would then start from an empty home and report no VMs, and macOS
+# would refuse to mount the real disk there later because the mount point is
+# occupied. So compare device numbers: same device as `/` means we are looking at
+# a stray directory, not the disk.
+#
+# That reasoning is specific to the default path. An explicit TART_HOME is a
+# deliberate choice of somewhere else — a store on the boot disk, usually,
+# because that is the machine's only disk — and there is no stray-mount-point
+# hazard to warn about. So the device check applies only to the default, and an
+# override is held to the weaker standard of actually being a VM store.
 require_vm_store() {
     local root_dev store_dev
-    root_dev="$(/usr/bin/stat -f '%d' / 2>/dev/null)"
 
-    if [ ! -d "$VM_VOLUME" ]; then
-        vm_store_error "The VM disk is not attached: $VM_VOLUME does not exist."
-        return 1
-    fi
+    if [ "$VM_STORE_IS_DEFAULT" = true ]; then
+        root_dev="$(/usr/bin/stat -f '%d' / 2>/dev/null)"
 
-    store_dev="$(/usr/bin/stat -f '%d' "$VM_VOLUME" 2>/dev/null)"
-    if [ "$store_dev" = "$root_dev" ]; then
-        vm_store_error \
-            "$VM_VOLUME is on the boot disk, so the external disk is not mounted." \
-            "Remove that directory once nothing is using it, or the disk cannot mount there:" \
-            "  rmdir '$VM_VOLUME'"
-        return 1
+        if [ ! -d "$VM_VOLUME" ]; then
+            vm_store_error "The VM disk is not attached: $VM_VOLUME does not exist."
+            return 1
+        fi
+
+        store_dev="$(/usr/bin/stat -f '%d' "$VM_VOLUME" 2>/dev/null)"
+        if [ "$store_dev" = "$root_dev" ]; then
+            vm_store_error \
+                "$VM_VOLUME is on the boot disk, so the external disk is not mounted." \
+                "Remove that directory once nothing is using it, or the disk cannot mount there:" \
+                "  rmdir '$VM_VOLUME'"
+            return 1
+        fi
     fi
 
     if [ ! -d "$TART_HOME/vms" ]; then
-        vm_store_error "The disk is attached but holds no VM store at $TART_HOME/vms."
+        vm_store_error "No VM store at $TART_HOME/vms."
         return 1
     fi
 
@@ -62,9 +80,12 @@ vm_store_error() {
         echo ""
         for line in "$@"; do echo "  $line"; done
         echo ""
-        echo "  The test VMs live on an external disk to keep ~27GB off the boot drive."
-        echo "  Attach it, or point somewhere else for this run:"
-        echo "      TART_HOME=/path/to/tart ./vm/run-tests.sh ..."
+        if [ "$VM_STORE_IS_DEFAULT" = true ]; then
+            echo "  The test VMs live on an external disk to keep ~27GB off the boot drive."
+            echo "  Attach it, or point somewhere else for this run:"
+            echo "      TART_HOME=/path/to/tart ./vm/run-tests.sh ..."
+            echo ""
+        fi
         echo ""
         echo "  If the working VM is broken rather than missing, restore the pristine copy:"
         echo "      TART_HOME='$TART_HOME' tart delete '${VM_NAME:-macos-dev}'"
